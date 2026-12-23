@@ -149,8 +149,8 @@ message, a pull request.
   returns, in its own terms. Cite no other client or tool as the source of a
   behaviour; name another product only to state compatibility, as the README
   does.
-- **Say who does what, in order.** "undici times out, so the transport throws a
-  `DaikinError` with status 504", never "a timeout surfaces as a 504".
+- **Say who does what, in order.** "The request times out, so the transport
+  throws a `DaikinError` with status 504", never "a timeout surfaces as a 504".
 - **Call a thing what the code calls it.** A buzzword or metaphor makes the
   reader translate it before they can act on it. Name the function, the
   endpoint, or the check.

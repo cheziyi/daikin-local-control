@@ -23,6 +23,19 @@ one that landed changes nothing. `reboot()` passes `{ retry: false }`, as should
 any caller of `command()`, `multireqGet()` or `multireqUpdate()` whose request
 is not safe to repeat.
 
+## HTTP client
+
+`DaikinTransport` sends through `node:http` and `node:https`, which spell the
+header `Host`. A DSIOT adapter on firmware 3.12.3 answers HTTP 403 to a request
+that spells it `host`, and answers the same request with `Host`.
+
+Rejected: undici, and the global `fetch` built on it. undici writes `host` in
+lower case whatever the caller passes, and has no option to change it.
+
+When the connection itself times out, the transport fails every queued request
+with it. An agent would try to connect again for each, so three requests to a
+unit that is switched off would take three times `timeoutInMs`.
+
 ## The read before a write
 
 `setState` takes only the fields to change, but a write carries more than

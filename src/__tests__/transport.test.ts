@@ -1,3 +1,5 @@
+import type { ServerResponse } from "node:http";
+import { type AddressInfo, createServer, type Socket } from "node:net";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DaikinAuthentication } from "../authentication.js";
 import { DaikinConnectionError, DaikinError } from "../error.js";
@@ -21,7 +23,35 @@ afterEach(async () => {
     transports.splice(0).map((transport) => transport.dispose()),
   );
   await stopMockAdapters();
+  for (const stop of rawServerStops.splice(0)) {
+    stop();
+  }
 });
+
+const rawServerStops: (() => void)[] = [];
+
+/** Starts a TCP server, for a reply `node:http` would not send, and returns
+ * its host. */
+async function startRawServer(
+  answer: (socket: Socket) => void,
+): Promise<string> {
+  const sockets: Socket[] = [];
+  const server = createServer((socket) => {
+    sockets.push(socket);
+    socket.on("error", () => {});
+    socket.on("data", () => answer(socket));
+  });
+  rawServerStops.push(() => {
+    for (const socket of sockets) {
+      socket.destroy();
+    }
+    server.close();
+  });
+  await new Promise<void>((resolve) =>
+    server.listen(0, "127.0.0.1", () => resolve()),
+  );
+  return `127.0.0.1:${(server.address() as AddressInfo).port}`;
+}
 
 function transportTo(
   options: Omit<DaikinTransportOptions, "terminalUuid"> & {
@@ -45,6 +75,12 @@ describe("DaikinTransport", () => {
         () =>
           new DaikinTransport({ host: "192.0.2.1", terminalUuid: "my-app" }),
       ).toThrow("The terminal uuid must be 32 lowercase hexadecimal digits");
+    });
+
+    it("throws an Error for a host with a path", () => {
+      expect(() => new DaikinTransport({ host: "192.0.2.1/path" })).toThrow(
+        "The host must be an address with an optional port: 192.0.2.1/path",
+      );
     });
   });
 
@@ -74,6 +110,83 @@ describe("DaikinTransport", () => {
       expect(adapter.received[0]?.headers["x-daikin-uuid"]).toBe(
         "fedcba9876543210fedcba9876543210",
       );
+    });
+
+    it("spells the Host header with a capital H", async () => {
+      const adapter = await startMockAdapter("ret=OK");
+
+      await transportTo({ host: adapter.host }).send(BASIC_INFO);
+
+      expect(adapter.received[0]?.rawHeaders).toContain("Host");
+      expect(adapter.received[0]?.headers.host).toBe(adapter.host);
+    });
+
+    it("sends one request at a time", async () => {
+      const responses: ServerResponse[] = [];
+      const adapter = await startMockAdapter((response) => {
+        responses.push(response);
+      });
+      const transport = transportTo({ host: adapter.host });
+
+      const first = transport.send(BASIC_INFO);
+      const second = transport.send(BASIC_INFO);
+      await vi.waitFor(() => expect(responses).toHaveLength(1));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(adapter.received).toHaveLength(1);
+
+      responses[0]?.end("first");
+      await expect(first).resolves.toBe("first");
+      await vi.waitFor(() => expect(responses).toHaveLength(2));
+      responses[1]?.end("second");
+      await expect(second).resolves.toBe("second");
+    });
+
+    it("sends the next request on the same connection", async () => {
+      const adapter = await startMockAdapter("ret=OK");
+      const transport = transportTo({ host: adapter.host });
+
+      await transport.send(BASIC_INFO);
+      await transport.send(BASIC_INFO);
+
+      expect(adapter.received).toHaveLength(2);
+      expect(adapter.received[1]?.remotePort).toBe(
+        adapter.received[0]?.remotePort,
+      );
+    });
+
+    it("closes the connection once it has been idle for 4 seconds", async () => {
+      let closedAfterInMs: number | undefined;
+      const adapter = await startMockAdapter((response) => {
+        const answeredAt = Date.now();
+        response.socket?.once("close", () => {
+          closedAfterInMs = Date.now() - answeredAt;
+        });
+        // By default the server announces 5 seconds, which alone makes the
+        // agent close after 4.
+        response.setHeader("Keep-Alive", "timeout=60");
+        response.end("ret=OK");
+      });
+
+      await transportTo({ host: adapter.host }).send(BASIC_INFO);
+
+      await vi.waitFor(() => expect(closedAfterInMs).toBeDefined(), 4_900);
+      expect(closedAfterInMs).toBeGreaterThan(3_500);
+    }, 10_000);
+
+    it("waits the whole timeoutInMs on a connection the adapter keeps for less", async () => {
+      let requestCount = 0;
+      const adapter = await startMockAdapter((response) => {
+        requestCount += 1;
+        response.setHeader("Keep-Alive", "timeout=2");
+        setTimeout(
+          () => response.end("ret=OK"),
+          requestCount === 1 ? 0 : 1_500,
+        );
+      });
+      const transport = transportTo({ host: adapter.host, timeoutInMs: 4_000 });
+      await transport.send(BASIC_INFO);
+
+      await expect(transport.send(BASIC_INFO)).resolves.toBe("ret=OK");
     });
 
     it("sends no X-Daikin-uuid without a uuid", async () => {
@@ -146,6 +259,19 @@ describe("DaikinTransport", () => {
       expect(JSON.parse(request?.body ?? "")).toEqual({ requests: [] });
     });
 
+    it("sends the length of a jsonBody in bytes, with a GET as well", async () => {
+      const adapter = await startMockAdapter("{}");
+
+      await transportTo({ host: adapter.host }).send({
+        method: "GET",
+        path: "/dsiot/multireq",
+        jsonBody: "é",
+      });
+
+      expect(adapter.received[0]?.headers["content-length"]).toBe("4");
+      expect(adapter.received[0]?.body).toBe('"é"');
+    });
+
     it("sends no content type without a jsonBody", async () => {
       const adapter = await startMockAdapter("ret=OK");
 
@@ -175,6 +301,55 @@ describe("DaikinTransport", () => {
       expect(error).toBeInstanceOf(DaikinError);
       expect(error).not.toBeInstanceOf(DaikinConnectionError);
       expect(error).toMatchObject({ httpStatusCode: 403 });
+    });
+
+    it("throws a DaikinError with status 101 when the adapter switches protocols", async () => {
+      const host = await startRawServer((socket) => {
+        socket.write(
+          "HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: x\r\n\r\n",
+        );
+      });
+
+      await expect(
+        transportTo({ host }).send(BASIC_INFO),
+      ).rejects.toMatchObject({ httpStatusCode: 101 });
+    });
+
+    it.each(["close", "keep-alive"])(
+      "returns a complete reply that stray bytes follow, with Connection: %s",
+      async (connection) => {
+        const host = await startRawServer((socket) => {
+          socket.write(
+            `HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: ${connection}\r\n\r\nret=OKstray`,
+          );
+        });
+
+        await expect(transportTo({ host }).send(BASIC_INFO)).resolves.toBe(
+          "ret=OK",
+        );
+      },
+    );
+
+    it("fails every queued request when the connection times out", async () => {
+      // It accepts the connection and never answers the TLS handshake.
+      const host = await startRawServer(() => {});
+      const transport = transportTo({
+        host,
+        usesHttps: true,
+        timeoutInMs: 500,
+      });
+      const startedAt = Date.now();
+
+      const errors = await Promise.all(
+        [1, 2, 3].map(() =>
+          transport.send(BASIC_INFO).catch((caught: unknown) => caught),
+        ),
+      );
+
+      expect(Date.now() - startedAt).toBeLessThan(950);
+      for (const error of errors) {
+        expect(error).toMatchObject({ httpStatusCode: 504 });
+      }
     });
 
     it("throws a DaikinConnectionError when the adapter drops the connection", async () => {
@@ -209,6 +384,29 @@ describe("DaikinTransport", () => {
       expect(error).toMatchObject({ httpStatusCode: 504 });
     });
 
+    it("throws a DaikinError with status 504 when the reply's body stops arriving", async () => {
+      const adapter = await startMockAdapter((response) => {
+        response.write("ret=");
+      });
+
+      const error = await transportTo({ host: adapter.host, timeoutInMs: 100 })
+        .send(BASIC_INFO)
+        .catch((caught: unknown) => caught);
+
+      expect(error).not.toBeInstanceOf(DaikinConnectionError);
+      expect(error).toMatchObject({ httpStatusCode: 504 });
+    });
+
+    it("throws a DaikinConnectionError when the adapter drops the connection during the reply's body", async () => {
+      const adapter = await startMockAdapter((response) => {
+        response.write("ret=", () => response.socket?.destroy());
+      });
+
+      await expect(
+        transportTo({ host: adapter.host }).send(BASIC_INFO),
+      ).rejects.toBeInstanceOf(DaikinConnectionError);
+    });
+
     it("throws an Error without sending once disposed", async () => {
       const adapter = await startMockAdapter("ret=OK");
       const transport = transportTo({ host: adapter.host });
@@ -229,6 +427,19 @@ describe("DaikinTransport", () => {
   });
 
   describe("dispose", () => {
+    it("lets a request already sent have its reply", async () => {
+      const adapter = await startMockAdapter((response) => {
+        setTimeout(() => response.end("ret=OK"), 50);
+      });
+      const transport = transportTo({ host: adapter.host });
+
+      const reply = transport.send(BASIC_INFO);
+      await vi.waitFor(() => expect(adapter.received).toHaveLength(1));
+      await transport.dispose();
+
+      await expect(reply).resolves.toBe("ret=OK");
+    });
+
     it("resolves when called a second time", async () => {
       const transport = transportTo({ host: "192.0.2.1" });
 
