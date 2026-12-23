@@ -1,4 +1,6 @@
-import { Client } from "undici";
+import * as http from "node:http";
+import * as https from "node:https";
+import { text } from "node:stream/consumers";
 import type { DaikinAuthentication } from "./authentication.js";
 import { encodeTerminalUuid } from "./codecs/credentials.js";
 import { DaikinConnectionError, DaikinError } from "./error.js";
@@ -48,12 +50,16 @@ const JSON_CONTENT_HEADERS = {
 
 const DEFAULT_TIMEOUT_IN_MS = 10_000;
 
+// An agent keeps an idle connection until the adapter closes it, and a request
+// sent just as it does fails. `reboot()` is not retried, so close it first.
+const IDLE_CONNECTION_TIMEOUT_IN_MS = 4_000;
+
 // The codes for a refused, reset or closed connection. Every other failure,
 // such as a timeout or a TLS error, is not one.
 const CONNECTION_FAILURE_CODES = new Set([
   "ECONNREFUSED",
   "ECONNRESET",
-  "UND_ERR_SOCKET",
+  "EPIPE",
 ]);
 
 export interface DaikinRequest {
@@ -102,12 +108,14 @@ export interface DaikinTlsOptions {
  * `DaikinAuthentication` contributes, and returns the reply's body as text for
  * a codec to parse.
  *
- * It holds one undici connection per adapter, so requests queue rather than
- * run in parallel: these small embedded servers are best talked to one request
- * at a time. */
+ * It holds one connection per adapter, so requests queue rather than run in
+ * parallel: these small embedded servers are best talked to one request at a
+ * time. It sends through `node:http`: see DESIGN.md#http-client. */
 export class DaikinTransport {
-  private readonly origin: string;
-  private readonly client: Client;
+  private readonly origin: URL;
+  private readonly agent: http.Agent;
+  private readonly timeoutInMs: number;
+  private readonly pendingReplies = new Set<Promise<string>>();
   private readonly terminalUuidHeaders: Record<string, string>;
   private disposal: Promise<void> | undefined;
 
@@ -115,21 +123,23 @@ export class DaikinTransport {
    * `options.terminalUuid` is not in the form
    * `DaikinTransportOptions.terminalUuid` describes. */
   constructor(private readonly options: DaikinTransportOptions) {
-    // Before the Client, so a uuid that throws leaves no connection open.
     this.terminalUuidHeaders =
       options.terminalUuid === undefined
         ? {}
         : encodeTerminalUuid(options.terminalUuid);
 
     const scheme = options.usesHttps ? "https" : "http";
-    this.origin = `${scheme}://${options.host.replace(/\/+$/, "")}`;
+    this.origin = new URL(`${scheme}://${options.host.replace(/\/+$/, "")}`);
+    this.timeoutInMs = options.timeoutInMs ?? DEFAULT_TIMEOUT_IN_MS;
 
-    const timeoutInMs = options.timeoutInMs ?? DEFAULT_TIMEOUT_IN_MS;
-    this.client = new Client(this.origin, {
-      connect: { timeout: timeoutInMs, ...tlsConnectOptions(options.tls) },
-      headersTimeout: timeoutInMs,
-      bodyTimeout: timeoutInMs,
-    });
+    const agentOptions = {
+      keepAlive: true,
+      maxSockets: 1,
+      timeout: IDLE_CONNECTION_TIMEOUT_IN_MS,
+    };
+    this.agent = options.usesHttps
+      ? new https.Agent({ ...agentOptions, ...tlsConnectOptions(options.tls) })
+      : new http.Agent(agentOptions);
   }
 
   /** Sends one request and returns the reply's body as text. It never retries:
@@ -147,6 +157,16 @@ export class DaikinTransport {
         `Daikin request to ${request.path} was not sent: the connection was disposed`,
       );
     }
+    const reply = this.sendAndCheck(request);
+    this.pendingReplies.add(reply);
+    try {
+      return await reply;
+    } finally {
+      this.pendingReplies.delete(reply);
+    }
+  }
+
+  private async sendAndCheck(request: DaikinRequest): Promise<string> {
     const authenticationQuery =
       (await this.options.authentication?.query()) ?? {};
     // Not URLSearchParams: it writes a space as `+`, and the adapter expects
@@ -164,19 +184,18 @@ export class DaikinTransport {
       ...(request.jsonBody !== undefined ? JSON_CONTENT_HEADERS : {}),
     };
 
-    let statusCode: number;
-    let text: string;
+    let reply: { statusCode: number; body: string };
     try {
-      const response = await this.client.request({
-        method: request.method,
-        path: query ? `${request.path}?${query}` : request.path,
-        headers,
-        ...(request.jsonBody !== undefined
-          ? { body: JSON.stringify(request.jsonBody) }
-          : {}),
-      });
-      statusCode = response.statusCode;
-      text = await response.body.text();
+      reply = await this.exchange(
+        {
+          method: request.method,
+          path: query ? `${request.path}?${query}` : request.path,
+          headers,
+        },
+        request.jsonBody !== undefined
+          ? JSON.stringify(request.jsonBody)
+          : undefined,
+      );
     } catch (error) {
       const message = `Daikin request to ${request.path} did not complete: ${String(error)}`;
       if (
@@ -189,22 +208,56 @@ export class DaikinTransport {
       throw new DaikinError(message, 504);
     }
 
-    if (statusCode < 200 || statusCode >= 300) {
+    if (reply.statusCode < 200 || reply.statusCode >= 300) {
       // The classic protocol signals logical failures in the body with HTTP 200,
       // so an HTTP error here is a transport-level one.
       throw new DaikinError(
         `Daikin request to ${request.path} failed`,
-        statusCode,
+        reply.statusCode,
       );
     }
-    return text;
+    return reply.body;
   }
 
-  /** Close the connection to the adapter. `await using` calls it at the end of
-   * the scope. A second call resolves once the first has closed it. */
+  private exchange(
+    options: http.RequestOptions,
+    body: string | undefined,
+  ): Promise<{ statusCode: number; body: string }> {
+    const { request: startRequest } = this.options.usesHttps ? https : http;
+    return new Promise((resolve, reject) => {
+      const request = startRequest(this.origin, {
+        ...options,
+        agent: this.agent,
+        timeout: this.timeoutInMs,
+      });
+      request.on("timeout", () => {
+        // Before `destroy`, which fails the request with ECONNRESET, the code
+        // of a connection the adapter dropped.
+        reject(new Error(`No answer within ${this.timeoutInMs} ms`));
+        request.destroy();
+      });
+      request.on("error", reject);
+      request.on("response", (response) => {
+        text(response).then(
+          (replyBody) =>
+            resolve({ statusCode: response.statusCode ?? 0, body: replyBody }),
+          reject,
+        );
+      });
+      request.end(body);
+    });
+  }
+
+  /** Close the connection to the adapter, once every request already sent has
+   * its reply. `await using` calls it at the end of the scope. A second call resolves once the first has closed it. */
   async dispose(): Promise<void> {
-    this.disposal ??= this.client.close();
+    this.disposal ??= this.closeAfterPendingReplies();
     await this.disposal;
+  }
+
+  private async closeAfterPendingReplies(): Promise<void> {
+    await Promise.allSettled(this.pendingReplies);
+    this.agent.destroy();
   }
 
   [Symbol.asyncDispose](): Promise<void> {

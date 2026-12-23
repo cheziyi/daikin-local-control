@@ -1,3 +1,4 @@
+import type { ServerResponse } from "node:http";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DaikinAuthentication } from "../authentication.js";
 import { DaikinConnectionError, DaikinError } from "../error.js";
@@ -74,6 +75,35 @@ describe("DaikinTransport", () => {
       expect(adapter.received[0]?.headers["x-daikin-uuid"]).toBe(
         "fedcba9876543210fedcba9876543210",
       );
+    });
+
+    it("spells the Host header with a capital H", async () => {
+      const adapter = await startMockAdapter("ret=OK");
+
+      await transportTo({ host: adapter.host }).send(BASIC_INFO);
+
+      expect(adapter.received[0]?.rawHeaders).toContain("Host");
+      expect(adapter.received[0]?.headers.host).toBe(adapter.host);
+    });
+
+    it("sends one request at a time", async () => {
+      const responses: ServerResponse[] = [];
+      const adapter = await startMockAdapter((response) => {
+        responses.push(response);
+      });
+      const transport = transportTo({ host: adapter.host });
+
+      const first = transport.send(BASIC_INFO);
+      const second = transport.send(BASIC_INFO);
+      await vi.waitFor(() => expect(responses).toHaveLength(1));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(adapter.received).toHaveLength(1);
+
+      responses[0]?.end("first");
+      await expect(first).resolves.toBe("first");
+      await vi.waitFor(() => expect(responses).toHaveLength(2));
+      responses[1]?.end("second");
+      await expect(second).resolves.toBe("second");
     });
 
     it("sends no X-Daikin-uuid without a uuid", async () => {
@@ -209,6 +239,29 @@ describe("DaikinTransport", () => {
       expect(error).toMatchObject({ httpStatusCode: 504 });
     });
 
+    it("throws a DaikinError with status 504 when the reply's body stops arriving", async () => {
+      const adapter = await startMockAdapter((response) => {
+        response.write("ret=");
+      });
+
+      const error = await transportTo({ host: adapter.host, timeoutInMs: 100 })
+        .send(BASIC_INFO)
+        .catch((caught: unknown) => caught);
+
+      expect(error).not.toBeInstanceOf(DaikinConnectionError);
+      expect(error).toMatchObject({ httpStatusCode: 504 });
+    });
+
+    it("throws a DaikinConnectionError when the adapter drops the connection during the reply's body", async () => {
+      const adapter = await startMockAdapter((response) => {
+        response.write("ret=", () => response.socket?.destroy());
+      });
+
+      await expect(
+        transportTo({ host: adapter.host }).send(BASIC_INFO),
+      ).rejects.toBeInstanceOf(DaikinConnectionError);
+    });
+
     it("throws an Error without sending once disposed", async () => {
       const adapter = await startMockAdapter("ret=OK");
       const transport = transportTo({ host: adapter.host });
@@ -229,6 +282,18 @@ describe("DaikinTransport", () => {
   });
 
   describe("dispose", () => {
+    it("lets a request already sent have its reply", async () => {
+      const adapter = await startMockAdapter((response) => {
+        setTimeout(() => response.end("ret=OK"), 50);
+      });
+      const transport = transportTo({ host: adapter.host });
+
+      const reply = transport.send(BASIC_INFO);
+      await transport.dispose();
+
+      await expect(reply).resolves.toBe("ret=OK");
+    });
+
     it("resolves when called a second time", async () => {
       const transport = transportTo({ host: "192.0.2.1" });
 

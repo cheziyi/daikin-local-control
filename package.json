@@ -75,8 +75,5 @@
   "packageManager": "pnpm@11.5.0",
   "engines": {
     "node": ">=22.19.0"
-  },
-  "dependencies": {
-    "undici": "^8.11.2"
   }
 }

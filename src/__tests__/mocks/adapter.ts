@@ -14,6 +14,8 @@ export interface ReceivedRequest {
   method: string | undefined;
   url: string | undefined;
   headers: IncomingHttpHeaders;
+  /** Names and values in turn, each name spelled as it was sent. */
+  rawHeaders: string[];
   body: string;
 }
 
@@ -51,6 +53,7 @@ export async function startMockAdapter(
         method: request.method,
         url: request.url,
         headers: request.headers,
+        rawHeaders: request.rawHeaders,
         body,
       });
       if (typeof reply === "string") {
