@@ -17,6 +17,8 @@ export interface ReceivedRequest {
   /** Names and values in turn, each name spelled as it was sent. */
   rawHeaders: string[];
   body: string;
+  /** The client's port, which is the same for requests on one connection. */
+  remotePort: number | undefined;
 }
 
 export interface MockAdapter {
@@ -55,6 +57,7 @@ export async function startMockAdapter(
         headers: request.headers,
         rawHeaders: request.rawHeaders,
         body,
+        remotePort: request.socket.remotePort,
       });
       if (typeof reply === "string") {
         response.end(reply);

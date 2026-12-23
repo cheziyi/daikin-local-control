@@ -32,6 +32,10 @@ that spells it `host`, and answers the same request with `Host`.
 Rejected: undici, and the global `fetch` built on it. undici writes `host` in
 lower case whatever the caller passes, and has no option to change it.
 
+When the connection itself times out, the transport fails every queued request
+with it. An agent would try to connect again for each, so three requests to a
+unit that is switched off would take three times `timeoutInMs`.
+
 ## The read before a write
 
 `setState` takes only the fields to change, but a write carries more than

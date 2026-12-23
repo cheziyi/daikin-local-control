@@ -1,6 +1,6 @@
 import * as http from "node:http";
 import * as https from "node:https";
-import { text } from "node:stream/consumers";
+import type { Socket } from "node:net";
 import type { DaikinAuthentication } from "./authentication.js";
 import { encodeTerminalUuid } from "./codecs/credentials.js";
 import { DaikinConnectionError, DaikinError } from "./error.js";
@@ -116,12 +116,16 @@ export class DaikinTransport {
   private readonly agent: http.Agent;
   private readonly timeoutInMs: number;
   private readonly pendingReplies = new Set<Promise<string>>();
+  /** Fails each request still waiting for the connection. */
+  private readonly queuedFailures = new Set<(error: Error) => void>();
+  private connectedSocket: Socket | undefined;
   private readonly terminalUuidHeaders: Record<string, string>;
   private disposal: Promise<void> | undefined;
 
   /** Call `dispose` when done with the adapter. It throws an `Error` when
    * `options.terminalUuid` is not in the form
-   * `DaikinTransportOptions.terminalUuid` describes. */
+   * `DaikinTransportOptions.terminalUuid` describes, or when `options.host`
+   * carries a path. */
   constructor(private readonly options: DaikinTransportOptions) {
     this.terminalUuidHeaders =
       options.terminalUuid === undefined
@@ -130,6 +134,11 @@ export class DaikinTransport {
 
     const scheme = options.usesHttps ? "https" : "http";
     this.origin = new URL(`${scheme}://${options.host.replace(/\/+$/, "")}`);
+    if (this.origin.href !== `${this.origin.origin}/`) {
+      throw new Error(
+        `The host must be an address with an optional port: ${options.host}`,
+      );
+    }
     this.timeoutInMs = options.timeoutInMs ?? DEFAULT_TIMEOUT_IN_MS;
 
     const agentOptions = {
@@ -178,10 +187,20 @@ export class DaikinTransport {
       )
       .join("&");
 
+    const body =
+      request.jsonBody !== undefined
+        ? JSON.stringify(request.jsonBody)
+        : undefined;
     const headers: Record<string, string> = {
       ...this.terminalUuidHeaders,
       ...((await this.options.authentication?.headers()) ?? {}),
-      ...(request.jsonBody !== undefined ? JSON_CONTENT_HEADERS : {}),
+      // Node sends the body of a GET without a length unless given one.
+      ...(body !== undefined
+        ? {
+            ...JSON_CONTENT_HEADERS,
+            "Content-Length": String(Buffer.byteLength(body)),
+          }
+        : {}),
     };
 
     let reply: { statusCode: number; body: string };
@@ -192,9 +211,7 @@ export class DaikinTransport {
           path: query ? `${request.path}?${query}` : request.path,
           headers,
         },
-        request.jsonBody !== undefined
-          ? JSON.stringify(request.jsonBody)
-          : undefined,
+        body,
       );
     } catch (error) {
       const message = `Daikin request to ${request.path} did not complete: ${String(error)}`;
@@ -228,28 +245,85 @@ export class DaikinTransport {
       const request = startRequest(this.origin, {
         ...options,
         agent: this.agent,
-        timeout: this.timeoutInMs,
       });
-      request.on("timeout", () => {
+      let response: http.IncomingMessage | undefined;
+      let timer: NodeJS.Timeout | undefined;
+
+      const succeed = (statusCode: number, replyBody: string) => {
+        clearTimeout(timer);
+        resolve({ statusCode, body: replyBody });
+      };
+      const fail = (error: unknown) => {
+        clearTimeout(timer);
+        this.queuedFailures.delete(fail);
         // Before `destroy`, which fails the request with ECONNRESET, the code
         // of a connection the adapter dropped.
-        reject(new Error(`No answer within ${this.timeoutInMs} ms`));
+        reject(error);
         request.destroy();
+      };
+      const restartTimer = () => {
+        clearTimeout(timer);
+        if (this.timeoutInMs === 0) {
+          return;
+        }
+        timer = setTimeout(() => {
+          const error = new Error(`No answer within ${this.timeoutInMs} ms`);
+          if (request.socket !== this.connectedSocket) {
+            for (const failQueued of [...this.queuedFailures]) {
+              failQueued(error);
+            }
+          }
+          fail(error);
+        }, this.timeoutInMs);
+      };
+
+      this.queuedFailures.add(fail);
+      request.on("socket", (socket) => {
+        this.queuedFailures.delete(fail);
+        if (request.destroyed) {
+          return;
+        }
+        restartTimer();
+        if (socket !== this.connectedSocket) {
+          socket.once(
+            this.options.usesHttps ? "secureConnect" : "connect",
+            () => {
+              this.connectedSocket = socket;
+              restartTimer();
+            },
+          );
+        }
       });
-      request.on("error", reject);
-      request.on("response", (response) => {
-        text(response).then(
-          (replyBody) =>
-            resolve({ statusCode: response.statusCode ?? 0, body: replyBody }),
-          reject,
-        );
+      request.on("error", (error) => {
+        // Bytes after a complete reply fail the request, but not the reply.
+        if (!response?.complete) {
+          fail(error);
+        }
+      });
+      // Without a listener, a 101 reply settles nothing.
+      request.on("upgrade", ({ statusCode }, socket) => {
+        socket.destroy();
+        succeed(statusCode ?? 0, "");
+      });
+      request.on("response", (received) => {
+        response = received;
+        restartTimer();
+        let replyBody = "";
+        received.setEncoding("utf8");
+        received.on("data", (chunk: string) => {
+          replyBody += chunk;
+          restartTimer();
+        });
+        received.on("end", () => succeed(received.statusCode ?? 0, replyBody));
+        received.on("error", fail);
       });
       request.end(body);
     });
   }
 
   /** Close the connection to the adapter, once every request already sent has
-   * its reply. `await using` calls it at the end of the scope. A second call resolves once the first has closed it. */
+   * its reply. `await using` calls it at the end of the scope. A second call
+   * resolves once the first has closed it. */
   async dispose(): Promise<void> {
     this.disposal ??= this.closeAfterPendingReplies();
     await this.disposal;
